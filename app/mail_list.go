@@ -171,6 +171,9 @@ type listSel struct {
 	list *ui.ListState // replaced, never zeroed: the last frame's tree still points at the old one
 	sel  ui.Selection[string]
 	cur  int // the row last chosen, -1 for none; the list keeps it on its item
+	// kept is the row last opened: the unread filter still shows it, read
+	// now, while it stays open, until another filter is chosen.
+	kept string
 }
 
 func (l *listSel) reset() { *l = listSel{list: &ui.ListState{}, cur: -1} }
@@ -498,7 +501,22 @@ func (p *mailPage) shown() []mailItem {
 	case p.filter == 0 || p.savedViewID() != 0: // a view says what it is about in its groups
 		return p.items
 	}
-	return slices.DeleteFunc(slices.Clone(p.items), func(it mailItem) bool { return it.Unread == 0 })
+	open := p.openKey()
+	return slices.DeleteFunc(slices.Clone(p.items), func(it mailItem) bool {
+		return it.Unread == 0 && (it.key() != open || it.key() != p.main.kept)
+	})
+}
+
+// openKey is the key of the row the reader shows, "" for none.
+func (p *mailPage) openKey() string {
+	switch rt := p.a.route; {
+	case rt.ThreadID == 0:
+		return ""
+	case rt.MessageID != 0:
+		return mailItem{ID: rt.MessageID}.key()
+	default:
+		return mailItem{ID: rt.ThreadID, Thread: true}.key()
+	}
 }
 
 // open shows rows[i] in the reader. Choosing a row is not navigation: the
@@ -508,6 +526,7 @@ func (p *mailPage) open(rows []mailItem, i int) {
 		return
 	}
 	it, r := rows[i], &p.a.route
+	p.main.kept = it.key()
 	if it.Thread {
 		r.ThreadID, r.MessageID = it.ID, 0
 	} else {
@@ -521,11 +540,8 @@ func (p *mailPage) open(rows []mailItem, i int) {
 // row left, or when what it shows is not in the list.
 func (p *mailPage) advance(gone []mailItem) {
 	rt := &p.a.route
-	open := mailItem{ID: rt.ThreadID, Thread: true}.key()
-	if rt.MessageID != 0 {
-		open = mailItem{ID: rt.MessageID}.key()
-	}
-	if rt.ThreadID == 0 || !slices.ContainsFunc(gone, func(g mailItem) bool { return g.key() == open }) {
+	open := p.openKey()
+	if open == "" || !slices.ContainsFunc(gone, func(g mailItem) bool { return g.key() == open }) {
 		return
 	}
 	if p.leaving == nil {
@@ -928,7 +944,9 @@ func (p *mailPage) showsFilterTabs() bool {
 }
 
 func (p *mailPage) filterTabs(c *ui.Context) {
-	kit.Tabs(c, &p.filter, kit.TabsOpts{}, kit.TabLabels(i18n.T("mail.filter.all"), i18n.T("mail.filter.unread")))
+	if kit.Tabs(c, &p.filter, kit.TabsOpts{}, kit.TabLabels(i18n.T("mail.filter.all"), i18n.T("mail.filter.unread"))).Changed() {
+		p.main.kept = "" // the filter chosen applies to the mail open too
+	}
 }
 
 // searchHint is the line under the search box: what was found, in which
@@ -1237,7 +1255,8 @@ func (p *mailPage) listView(c *ui.Context) {
 		// The list's end is the end of the rows it shows, not of the mail: under
 		// the unread filter an empty list means nothing unread is loaded, and
 		// paging the rest of the mail in would flip this state on every page.
-		if len(es) > 0 || paging {
+		// Nor is one holding only the open mail, kept there though read.
+		if slices.ContainsFunc(rows, func(it mailItem) bool { return p.filter == 0 || it.Unread > 0 }) || paging {
 			p.loadMore()
 		}
 		p.loadOlder()
