@@ -1052,8 +1052,10 @@ func (s *Service) setStatus(ctx context.Context, accountID int64, status, detail
 // is on one folder at most, the one mailsync.RoleFolder resolves; inbox and
 // Gmail's Starred (flagged) are detected only.
 func (s *Service) ListFolders(ctx context.Context, accountID int64) ([]Folder, error) {
-	rows, err := s.db.Query(ctx, `SELECT id, account_id, name, COALESCE(role, ''), role_override, delim
-		FROM folders WHERE account_id = ? ORDER BY id`, accountID)
+	sc := s.accessScope(ctx)
+	// Roles resolve over every folder, as mailsync.RoleFolder does; the scope only hides rows (ADR 0045).
+	rows, err := s.db.Query(ctx, `SELECT id, account_id, name, COALESCE(role, ''), role_override, delim, `+sc.folders("f")+`
+		FROM folders f WHERE account_id = ? ORDER BY id`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -1068,7 +1070,7 @@ func (s *Service) ListFolders(ctx context.Context, accountID int64) ([]Folder, e
 		FROM folders f
 		JOIN message_locations l ON l.folder_id = f.id AND l.shown = 1
 		JOIN messages m ON m.id = l.message_id
-		WHERE f.account_id = ? AND `+notPurgedCond+`
+		WHERE f.account_id = ? AND `+notPurgedCond+` AND `+sc.messages("m")+`
 		GROUP BY l.folder_id`, accountID)
 	if err != nil {
 		return nil, err
@@ -1105,6 +1107,9 @@ func (s *Service) ListFolders(ctx context.Context, accountID int64) ([]Folder, e
 	}
 	out := make([]Folder, 0, len(rows.Values))
 	for _, r := range rows.Values {
+		if store.Int(r[6]) == 0 {
+			continue
+		}
 		id := store.Int(r[0])
 		det := store.Str(r[3])
 		if det != "inbox" && det != "flagged" {
