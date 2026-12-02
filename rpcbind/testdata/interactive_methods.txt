@@ -13,6 +13,7 @@ CachedAttachments
 Delete
 DeleteConversation
 DeleteDraftIfEmpty
+DraftAttachmentFiles
 Find
 GetConversation
 GetDraft
