@@ -63,8 +63,9 @@ type Approval struct {
 	Destinations              []string
 	// SessionAllow: 本次对话都允许 can approve it (ResolveApprovalForConversation).
 	SessionAllow bool
-	// DraftID is the draft it made (an allowed create_draft), while that
-	// draft exists: 0 once it is sent or deleted.
+	// DraftID is the draft it made (an allowed create_draft) or changed (an
+	// allowed edit_draft), while that draft exists: 0 once it is sent or
+	// deleted.
 	DraftID int64
 	// DraftEdit: it edits the draft of its conversation (update_draft,
 	// update_selection), which the compose window shows in place.
@@ -258,6 +259,13 @@ func (a approvalRow) toolResult() ai.ToolResult {
 	}
 	if a.State == "done" {
 		r.Output = json.RawMessage(a.result)
+		if a.Tool == "create_draft" && a.DraftID > 0 { // made in the commit: its id is known only now
+			var m map[string]any
+			if json.Unmarshal(r.Output, &m) == nil {
+				m["draft_id"] = a.DraftID
+				r.Output, _ = json.Marshal(m)
+			}
+		}
 	} else {
 		r.Error = a.result
 	}
@@ -268,7 +276,8 @@ func (s *Service) approvalRows(ctx context.Context, where string, args ...any) (
 	rows, err := s.db.Query(ctx, `SELECT a.id, a.run_id, r.conversation_id, a.seq, a.tool, a.args, a.summary, a.state, a.result,
 		a.call_id, a.target_kind, a.target_id, a.target_version, a.destinations, a.binding, a.source, a.extension,
 		CASE a.source WHEN 'mcp' THEN (SELECT name FROM mcp_servers WHERE id = CAST(a.extension AS INTEGER)) END,
-		(SELECT MAX(id) FROM drafts WHERE ai_approval_id = a.id), a.input
+		COALESCE((SELECT MAX(id) FROM drafts WHERE ai_approval_id = a.id),
+			CASE WHEN a.tool = 'edit_draft' AND a.state = 'done' THEN (SELECT id FROM drafts WHERE id = a.target_id) END), a.input
 		FROM approvals a JOIN runs r ON r.id = a.run_id
 		WHERE `+where+" ORDER BY a.run_id, a.seq", args...)
 	if err != nil {
@@ -400,6 +409,11 @@ func (s *Service) decideAs(ctx context.Context, id int64, accept bool, args json
 		if args, err = confirmedRuleArgs(a.Args, args); err != nil {
 			return err
 		}
+	}
+	// What these write is bound to the draft their approval names (its revision,
+	// not in the outbox): edited arguments could name another, unchecked. They take none at all.
+	if accept && args != nil && (a.Tool == "edit_draft" || a.Tool == "delete_draft") {
+		return fmt.Errorf("%s takes no edited arguments", a.Tool)
 	}
 	if accept && args != nil && a.targetKind == "draft" {
 		// execute's guard checks the bound draft and revision: edited arguments name them too.
@@ -538,6 +552,9 @@ func (s *Service) execute(ctx context.Context, a approvalRow, ex *executor, args
 	}
 	if a.Tool == "set_reply_deadline" {
 		s.publishView() // views reread, as after commitDeadline
+	}
+	if a.Tool == "edit_draft" {
+		s.bus.Publish(events.Event{Type: events.DraftsChanged, DraftID: a.targetID}) // a compose window showing it reloads
 	}
 	if a.Tool == "delete_draft" {
 		// After the commit: a crash before this leaves files the next start removes.
